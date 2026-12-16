@@ -1795,7 +1795,8 @@ async function renderWindow({ keepScroll = false } = {}) {
     `refresh keep=${keepScroll ? 1 : 0} nav=${navAnchor ? 1 : 0} atTop=${wasAtTop ? 1 : 0} ` +
       `anchor=${restoreAnchor?.id ?? (anchor ? String(anchor.id) : "-")} at=${anchorAt ?? "-"} ` +
       `from=${from} got=${res.offset}+${res.items.length}/${wlTotal} ` +
-      `first=${wl?.firstVisible?.() ?? "-"} top=${Math.round(wl?.scroller.scrollTop ?? 0)}`
+      `first=${wl?.firstVisible?.() ?? "-"} top=${Math.round(wl?.scroller.scrollTop ?? 0)} ` +
+      `max=${Math.round((wl?.scroller.scrollHeight ?? 0) - (wl?.scroller.clientHeight ?? 0))}`
   );
   schedulePrefetch();
   // 文件失效检测只查**已加载**的行 —— 全量查一次 10 万个 id 是旧路径的成本

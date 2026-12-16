@@ -1917,6 +1917,12 @@ html:not(.hovers-off) .btn-primary.is-cta:hover {
 .vl-inner {
   position: relative;
   width: 100%;
+  /* .history 是 flex 列容器（gap:8px 那套是给旧的流式列表用的）。flex 子项默认
+     flex-shrink:1，会把这里用 JS 设的「总高」压回容器高度 —— 于是 scrollHeight
+     只能靠已渲染的行（绝对定位、translateY）撑出来：还原到远处位置时 scrollTop
+     被浏览器夹在一个固定小位置、滚不到目标（2026-12-16 实测 first 总停在 7、
+     top 573），要等预取把上方页并回来才勉强伸长。必须 flex:none 让总高生效。 */
+  flex: none;
 }
 
 .vl-row {
