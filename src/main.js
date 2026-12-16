@@ -1190,7 +1190,15 @@ function bindNav() {
       const oldHist = oldView.querySelector(".history");
       if (oldHist && wl) {
         // 列表页：记锚点；当时就在顶部则记 null（下次回来从顶部开始）
-        viewAnchorMemo.set(currentView, oldHist.scrollTop <= TOP_EPS ? null : wl.getAnchor());
+        const saved = oldHist.scrollTop <= TOP_EPS ? null : wl.getAnchor();
+        viewAnchorMemo.set(currentView, saved);
+        reportFrontend(
+          "INFO",
+          "scroll",
+          `save view=${currentView} anchor=${saved?.id ?? "-"} dy=${Math.round(saved?.dy ?? 0)} ` +
+            `first=${wl.firstVisible?.() ?? "-"} top=${Math.round(oldHist.scrollTop)} ` +
+            `total=${wl.total} start=${wl.start}`
+        );
       } else {
         const cur = oldView.querySelector(".settings-body")?.scrollTop ?? 0;
         viewScrollMemo.set(currentView, cur);
@@ -1596,7 +1604,7 @@ function absorbPage(offset, pageItems) {
       "INFO",
       "scroll",
       `absorb offset=${offset} n=${pageItems.length} start=${wlState.start} ` +
-        `anchor=${anchor?.id ?? "-"} first=${wl.firstVisible()} top=${Math.round(wl.scroller.scrollTop)}`
+        `anchor=${anchor?.id ?? "-"} dy=${Math.round(anchor?.dy ?? 0)} first=${wl.firstVisible()} top=${Math.round(wl.scroller.scrollTop)}`
     );
   }
 }
@@ -1793,7 +1801,7 @@ async function renderWindow({ keepScroll = false } = {}) {
     "INFO",
     "scroll",
     `refresh keep=${keepScroll ? 1 : 0} nav=${navAnchor ? 1 : 0} atTop=${wasAtTop ? 1 : 0} ` +
-      `anchor=${restoreAnchor?.id ?? (anchor ? String(anchor.id) : "-")} at=${anchorAt ?? "-"} ` +
+      `anchor=${restoreAnchor?.id ?? (anchor ? String(anchor.id) : "-")} dy=${Math.round(restoreAnchor?.dy ?? 0)} at=${anchorAt ?? "-"} ` +
       `from=${from} got=${res.offset}+${res.items.length}/${wlTotal} ` +
       `first=${wl?.firstVisible?.() ?? "-"} top=${Math.round(wl?.scroller.scrollTop ?? 0)} ` +
       `max=${Math.round((wl?.scroller.scrollHeight ?? 0) - (wl?.scroller.clientHeight ?? 0))}`
