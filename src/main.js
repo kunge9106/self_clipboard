@@ -215,18 +215,21 @@ let settings = null; // 后端配置（get_settings）
 // 切换标签后重新 settingsHtml() + bindSettings() 即可（见 bindSettings 里的标签点击）。
 let settingsTab = "general";
 
-// 「切换时记住位置」用：每个视图/设置栏目各记一个 scrollTop。
+// 「切换时记住位置」用：设置页各栏目记 scrollTop（像素）；列表页各记**锚点**
+// （{ id, dy } —— 虚拟窗口要按 id 对齐数据，单记像素会「中间被当成顶部」）。
 // 只在设置开关打开时读写；关掉时清空，行为回到「换内容回顶部」。
-const viewScrollMemo = new Map();
+const viewScrollMemo = new Map(); // 视图名 / "tab:<栏目>" → scrollTop 像素
+const viewAnchorMemo = new Map(); // 列表视图 → { id, dy } | null（null = 当时在顶部）
 // 本次切换要恢复到的位置。null = 不恢复（正常回顶部）。
 // 由 bindNav / 设置页标签点击写入，由 render 的收尾处消费并清空。
 let pendingScrollRestore = null;
 /**
- * 切视图时记下的**锚点**（位置 + 那条的 id）。
+ * 本次切换要还原到的**目标视图自己的**锚点（位置 + 那条的 id）。
  *
  * 为什么不能只记像素：列表是虚拟窗口，数据从 `from` 开始取。只还原 scrollTop
- * 会让视口停在中间、数据仍从第 0 条开始 —— 表现就是「切回来中间被当成顶部」，
- * 后续收藏/新增也会按错误的位置算锚点。锚点带着 id，取页时会从它所在页开始。
+ * 会让视口停在中间、数据仍从第 0 条开始 —— 表现就是「切回来中间被当成顶部」。
+ * 为什么是「各记各的」：旧实现把**离开的页面**的锚点带到新页面，导致切回历史时
+ * 按别的页面的条目定位，位置总是偏一点（2026-12-16 用户实测「切换后上滑一点」）。
  */
 let pendingAnchor = null;
 
@@ -1177,21 +1180,28 @@ function bindNav() {
     const navItems = [...document.querySelectorAll(".nav-item[data-view]")];
     const prevIdx = navItems.findIndex((n) => n.classList.contains("is-active"));
     navSwapDir = navItems.indexOf(item) >= prevIdx ? 1 : -1;
-    // 「切换时记住位置」：必须在改 DOM **之前**读旧容器的 scrollTop，
-    // 一旦 innerHTML 被换掉，旧位置就没了。
+    // 「切换时记住位置」：必须在改 DOM **之前**读旧容器 —— 一旦 innerHTML 被换掉，
+    // 旧位置就没了。**每个页面各记各的**：当前页记下自己的位置，目标页取出自己的
+    // 记忆；没去过的页面从顶部开始。旧实现把「离开的页面」的锚点带到新页面，
+    // 切回历史时按别的页面的条目定位，位置会偏一点（2026-12-16 实测「上滑一点」）。
+    const targetView = item.dataset.view;
     if (settings?.keepScroll) {
       const oldView = document.getElementById("view");
       const oldHist = oldView.querySelector(".history");
-      const cur =
-        oldHist?.scrollTop ?? oldView.querySelector(".settings-body")?.scrollTop ?? 0;
-      viewScrollMemo.set(currentView, cur);
-      // 列表用锚点（虚拟窗口要按它对齐数据）；设置页不是虚拟列表，继续用像素
-      pendingAnchor = oldHist && wl ? wl.getAnchor() : null;
-      pendingScrollRestore =
-        item.dataset.view === "settings"
-          ? (viewScrollMemo.get("tab:" + settingsTab) ?? 0)
-          : null;
+      if (oldHist && wl) {
+        // 列表页：记锚点；当时就在顶部则记 null（下次回来从顶部开始）
+        viewAnchorMemo.set(currentView, oldHist.scrollTop <= TOP_EPS ? null : wl.getAnchor());
+      } else {
+        const cur = oldView.querySelector(".settings-body")?.scrollTop ?? 0;
+        viewScrollMemo.set(currentView, cur);
+      }
+      const targetIsSettings = targetView === "settings";
+      pendingAnchor = targetIsSettings ? null : (viewAnchorMemo.get(targetView) ?? null);
+      pendingScrollRestore = targetIsSettings
+        ? (viewScrollMemo.get("tab:" + settingsTab) ?? 0)
+        : null;
     } else {
+      viewAnchorMemo.clear();
       pendingAnchor = null;
       pendingScrollRestore = null;
     }
@@ -1201,7 +1211,7 @@ function bindNav() {
       .querySelectorAll(".nav-item")
       .forEach((n) => n.classList.remove("is-active"));
     item.classList.add("is-active");
-    currentView = item.dataset.view;
+    currentView = targetView;
     rememberView();
     // 换分类 = 换了一批条目，选中集合不再对应，直接退出批量模式
     selectMode = false;
@@ -1467,18 +1477,18 @@ function scheduleWindowRender() {
 }
 
 /**
- * 回到顶部：滚过一屏才出现。
+ * 回到顶部：每个列表页都有（设置页由 hideToTop 收起），页面向下滚过一点就出现。
  *
- * 节流用 `passive` 就行：这里只读 `scrollTop`、只切一个 class，
- * 不需要额外防抖（滚动事件本身已经是按帧合并的）。
- * 平滑滚动要尊重系统的「减少动画」开关。
+ * 旧条件 `scrollTop > clientHeight`（滚过一屏才出现）会让短列表永远没有这个按钮 ——
+ * 图片 / 文件页只有十几条，最大滚动量还不到一屏高（2026-12-16 用户实测）。
+ * 监听用 `passive` 即可：只读 `scrollTop`、只切一个 class，滚动事件本身已按帧合并；
+ * 滚动高度被浏览器夹在有效范围里，所以只看 scrollTop 即可，不需要再算能否滚动。
  */
 function bindToTop(scroller) {
   const btn = document.getElementById("to-top");
   if (!btn) return;
   const update = () => {
-    // 只有超过一屏才给按钮：短列表一屏装得下，按钮反而碍事
-    btn.classList.toggle("is-on", scroller.scrollTop > scroller.clientHeight);
+    btn.classList.toggle("is-on", scroller.scrollTop > 2);
   };
   scroller.addEventListener("scroll", update, { passive: true });
   btn.onclick = () => {
@@ -1659,17 +1669,24 @@ async function renderWindow({ keepScroll = false } = {}) {
   const navAnchor = pendingAnchor;
   pendingAnchor = null;
   const anchor = navAnchor ?? (keepScroll && wl && !wasAtTop ? wl.getAnchor() : null);
-  // 保位置时取「锚点所在的那一页」而不是窗口起点：窗口可能有上千条（一路滚下来
-  // 累积的），只取起点那一页会把视口里的内容整片丢掉。
+  // 取页起点：
+  //   · keepScroll（同一视图内重绘）：锚点下标在旧列表的 idToIndex 里查得到，
+  //     从它所在页（页对齐）开始取；
+  //   · navAnchor（切回某视图）：锚点是**目标视图自己的**记忆，旧列表里查不到它的
+  //     下标 —— 只传 anchorId、offset 传 0，由后端按锚点校正给出它所在的那一页。
   let from = 0;
   let anchorId = null;
   let anchorAt = null;
-  if (keepScroll && wl && anchor && anchor.id != null) {
-    const at = wl.idToIndex.get(anchor.id);
-    if (at !== undefined) {
-      anchorAt = at;
-      from = Math.max(0, Math.floor(at / WINDOW_LIMIT) * WINDOW_LIMIT);
+  if (anchor && anchor.id != null) {
+    if (navAnchor) {
       anchorId = anchor.id;
+    } else if (keepScroll && wl) {
+      const at = wl.idToIndex.get(anchor.id);
+      if (at !== undefined) {
+        anchorAt = at;
+        from = Math.max(0, Math.floor(at / WINDOW_LIMIT) * WINDOW_LIMIT);
+        anchorId = anchor.id;
+      }
     }
   }
 
@@ -1699,6 +1716,7 @@ async function renderWindow({ keepScroll = false } = {}) {
       view.innerHTML = `<div class="empty"><div class="empty-title">列表加载失败</div>
         <div class="empty-sub">请重试，或查看日志</div></div>`;
       flushNavSwap(view);
+      hideToTop();
       if (wl) {
         wl.destroy();
         wl = null;
@@ -1721,11 +1739,24 @@ async function renderWindow({ keepScroll = false } = {}) {
     }
     wlState = null;
     flushNavSwap(view);
+    hideToTop();
     // **不要在这里清 items**：它是全量轻量索引，与「当前视图/搜索是否有结果」
     // 无关。清掉之后搜 0 条再清搜索，索引就空了 → 批量勾选文件条目删除时
     // askPurgeFiles 筛不到目标 → 确认框被跳过 → 开了「同时删本地文件」也不删
     // （复核 P1-终审-1，与 e70a802 同一类静默失效）。
     return;
+  }
+
+  // 切页回来时记忆里的那条可能已经不在了（被删 / 被清理）：此时从顶部开始，
+  // 不能拿 anchor.dy 当 scrollTop —— 那是行内偏移（几十像素），会把页面停在顶部附近。
+  let restoreAnchor = anchor;
+  if (
+    navAnchor &&
+    restoreAnchor &&
+    restoreAnchor.id != null &&
+    !res.items.some((it) => it.id === restoreAnchor.id)
+  ) {
+    restoreAnchor = null;
   }
 
   wlState = { start: res.offset, items: res.items.slice() };
@@ -1737,21 +1768,22 @@ async function renderWindow({ keepScroll = false } = {}) {
   wl.setTotal(wlTotal);
   wl.setWindow(wlState.start, wlState.items);
   wl.render();
-  if (anchor) {
+  if (restoreAnchor) {
     // **必须在行进 DOM 之后**再设 scrollTop。新容器刚 appendChild、行还没填时，
     // 浏览器算出的 scrollHeight / clientHeight 都是 0，赋进去的值会被静默夹回 0
     // —— 表现就是「点了收藏 / 来了新内容，列表跳回顶部」，而且不报任何错。
-    wl.restoreAnchor(anchor);
+    const wanted = restoreAnchor;
+    wl.restoreAnchor(wanted);
     // 图片行的高度要等首帧标定，个别情况下这一帧仍被夹住 → 下一帧再对齐一次。
     const restoreToken = wlToken;
     requestAnimationFrame(() => {
-      if (restoreToken === wlToken && wl?.scroller) wl.restoreAnchor(anchor);
+      if (restoreToken === wlToken && wl?.scroller) wl.restoreAnchor(wanted);
     });
   }
   // 「切换时记住位置」：必须在内容进 DOM **之后**设置，否则高度还是 0，
   // 浏览器会把 scrollTop 夹回 0（赋值不报错，表现为「开关开了也没用」）。
   // 像素还原只作兜底：锚点已经能精确定位，再叠一次像素会把位置带偏
-  if (!anchor && pendingScrollRestore !== null) {
+  if (!restoreAnchor && pendingScrollRestore !== null) {
     wl.scroller.scrollTop = pendingScrollRestore;
   }
   pendingScrollRestore = null;
@@ -1760,8 +1792,8 @@ async function renderWindow({ keepScroll = false } = {}) {
   reportFrontend(
     "INFO",
     "scroll",
-    `refresh keep=${keepScroll ? 1 : 0} atTop=${wasAtTop ? 1 : 0} ` +
-      `anchor=${anchorId ?? (anchor ? String(anchor.id) : "-")} at=${anchorAt ?? "-"} ` +
+    `refresh keep=${keepScroll ? 1 : 0} nav=${navAnchor ? 1 : 0} atTop=${wasAtTop ? 1 : 0} ` +
+      `anchor=${restoreAnchor?.id ?? (anchor ? String(anchor.id) : "-")} at=${anchorAt ?? "-"} ` +
       `from=${from} got=${res.offset}+${res.items.length}/${wlTotal} ` +
       `first=${wl?.firstVisible?.() ?? "-"} top=${Math.round(wl?.scroller.scrollTop ?? 0)}`
   );
@@ -1837,6 +1869,7 @@ function render({ keepScroll = false } = {}) {
   if (currentView === "files" && !fileCopyOn()) {
     // 同上：说明页不是列表，别让在途的列表渲染回来覆盖它
     wlToken++;
+    pendingAnchor = null; // 说明页不渲染列表，切页锚点别留给后面的重绘
     document.getElementById("status-count").textContent = "共 0 条";
     view.innerHTML = `<div class="empty">
       <div class="empty-title">文件复制已关闭</div>
@@ -5009,7 +5042,10 @@ function bindSettings(view) {
       try {
         await invoke("set_keep_scroll", { value: keepScrollEl.checked });
         settings = await invoke("get_settings");
-        if (!keepScrollEl.checked) viewScrollMemo.clear();
+        if (!keepScrollEl.checked) {
+          viewScrollMemo.clear();
+          viewAnchorMemo.clear();
+        }
         // 一句话就够：这个开关的效果要切一次才看得见，文案说明状态而不解释原理
         toast(keepScrollEl.checked ? "保留滚动位置" : "关闭位置记忆");
       } catch (e) {
