@@ -181,6 +181,30 @@ test("锚点还原：上方插入内容后，视口顶端仍是同一条", () =>
   assert.equal(vl.firstVisible(), beforeIndex + 3, "还原后视口顶端仍是同一条");
 });
 
+test("补回上方页后按锚点还原：视口不因「估值→真实行高」而跳", () => {
+  // 与 renderWindow(keepScroll:true) 的流程一致：窗口先从锚点所在位置开始（前段未加载，
+  // 偏移按平均估值排），随后预取把第 0 页并回来（前段换成真实行高）。
+  const { vl, scroller, items } = makeList({
+    total: 600,
+    itemsPerPage: 600,
+    heightFor: (item) => (heightClassOf(item) === 4 ? 100 : 78),
+  });
+  scroller.scrollTop = 86 * 120 + 12;
+  vl.render();
+  const anchor = vl.getAnchor();
+  const at = vl.firstVisible();
+
+  vl.setWindow(at, items.slice(at, at + 200));
+  vl.render();
+  vl.restoreAnchor(anchor);
+  assert.equal(vl.firstVisible(), at, "锚点应在视口顶端");
+
+  const keep = vl.getAnchor();
+  vl.setWindow(0, items.slice(0, 200)); // 预取并回第 0 页
+  vl.restoreAnchor(keep);
+  assert.equal(vl.firstVisible(), at, "并页后仍停在同一条，不能因行高换成真实值而跳");
+});
+
 test("删除当前行后：视口顶端落到下一条，不跳到顶上", () => {
   const { vl, scroller, items } = makeList({ total: 1000 });
   scroller.scrollTop = 80 * 20;

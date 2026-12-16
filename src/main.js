@@ -51,19 +51,82 @@ const appWindow = getCurrentWindow();
 // 防递归：reportFrontend 自身绝不再调 console.error（内部全 try/catch 吞掉），
 // 否则上报失败→console.error→再上报→死循环。
 // ---------------------------------------------------------------------------
-function reportFrontend(level, tag, msg) {
+// 启动早期 IPC 没就绪时，连「上报日志」本身都会失败 —— 最需要日志的那几秒反而一片
+// 空白（2026-12-16 实测：首次启动降级成实底，日志里没有任何前端 ERROR）。
+// 失败的上报先入队，IPC 通了由 flushFrontendLogBacklog 补发。上限 200 条，
+// 免得 IPC 永久不可用时队列无限增长。
+const frontendLogBacklog = [];
+const FRONTEND_LOG_BACKLOG_MAX = 200;
+let frontendLogFlushing = false;
+function queueFrontendLog(entry) {
+  if (frontendLogBacklog.length >= FRONTEND_LOG_BACKLOG_MAX) frontendLogBacklog.shift();
+  frontendLogBacklog.push(entry);
+}
+async function flushFrontendLogBacklog() {
+  if (frontendLogFlushing) return; // 同一时刻只跑一条补发链，避免并发 shift 漏条目
+  frontendLogFlushing = true;
   try {
-    invoke("frontend_log", {
-      // 统一大写：调用点历史上混用了 "warn" / "WARN" / "ERROR"，检索日志时
-      // 只搜大写会漏掉小写的那几条（审查 O2）。入口收口比逐个改调用点可靠 ——
-      // 新写的调用忘了规范也不会再分叉。
-      level: String(level).toUpperCase(),
-      tag,
-      msg: String(msg).slice(0, 2000),
-    }).catch(() => {});
-  } catch {
-    /* 上报失败就放弃，绝不能再抛 */
+    while (frontendLogBacklog.length) {
+      const entry = frontendLogBacklog[0];
+      try {
+        await invoke("frontend_log", entry);
+      } catch {
+        return; // 还不通就留着，下次再试
+      }
+      frontendLogBacklog.shift();
+    }
+  } finally {
+    frontendLogFlushing = false;
   }
+}
+
+function reportFrontend(level, tag, msg) {
+  const entry = {
+    // 统一大写：调用点历史上混用了 "warn" / "WARN" / "ERROR"，检索日志时
+    // 只搜大写会漏掉小写的那几条（审查 O2）。入口收口比逐个改调用点可靠 ——
+    // 新写的调用忘了规范也不会再分叉。
+    level: String(level).toUpperCase(),
+    tag,
+    msg: String(msg).slice(0, 2000),
+  };
+  try {
+    invoke("frontend_log", entry)
+      .then(() => {
+        // 通道通着，顺手把之前积压的补发掉（不 await，绝不阻塞调用方）
+        if (frontendLogBacklog.length) void flushFrontendLogBacklog();
+      })
+      .catch(() => queueFrontendLog(entry));
+  } catch {
+    // 启动早期 Tauri 注入未就绪时 invoke 会直接抛；同样先入队，等 IPC 通了补发
+    queueFrontendLog(entry);
+  }
+}
+
+/**
+ * 启动期的调用：失败 / 超时就退避重试，并记录每次失败与最终结果。
+ *
+ * 为什么需要：启动瞬间前端脚本可能早于 IPC 通道就绪就跑起来（WebView2 冷启动更慢）。
+ * 旧代码把一次失败当成了永久结论 —— `effect_info` 失败给 body 挂上 tier-solid 且
+ * 再也不摘、`get_settings` 失败就带着空配置把设置页画成全关。2026-12-16 首次开机
+ * 实测到的正是这个状态，只有重启才恢复。启动期的调用必须等到 IPC 就绪为止。
+ */
+async function withBootRetry(fn, label, { attempts = 6, timeoutMs = 1500 } = {}) {
+  let lastErr;
+  for (let n = 1; n <= attempts; n++) {
+    try {
+      const timeout = new Promise((_, reject) =>
+        setTimeout(() => reject(new Error(`timeout ${timeoutMs}ms`)), timeoutMs)
+      );
+      const res = await Promise.race([fn(), timeout]);
+      if (n > 1) reportFrontend("INFO", "boot", `invoke.retry.ok cmd=${label} attempt=${n}`);
+      return res;
+    } catch (e) {
+      lastErr = e;
+      reportFrontend("WARN", "boot", `invoke.fail cmd=${label} attempt=${n}/${attempts} err=${e}`);
+      if (n < attempts) await new Promise((r) => setTimeout(r, 150 * n));
+    }
+  }
+  throw lastErr;
 }
 
 window.addEventListener("error", (e) => {
@@ -152,18 +215,21 @@ let settings = null; // 后端配置（get_settings）
 // 切换标签后重新 settingsHtml() + bindSettings() 即可（见 bindSettings 里的标签点击）。
 let settingsTab = "general";
 
-// 「切换时记住位置」用：每个视图/设置栏目各记一个 scrollTop。
+// 「切换时记住位置」用：设置页各栏目记 scrollTop（像素）；列表页各记**锚点**
+// （{ id, dy } —— 虚拟窗口要按 id 对齐数据，单记像素会「中间被当成顶部」）。
 // 只在设置开关打开时读写；关掉时清空，行为回到「换内容回顶部」。
-const viewScrollMemo = new Map();
+const viewScrollMemo = new Map(); // 视图名 / "tab:<栏目>" → scrollTop 像素
+const viewAnchorMemo = new Map(); // 列表视图 → { id, dy } | null（null = 当时在顶部）
 // 本次切换要恢复到的位置。null = 不恢复（正常回顶部）。
 // 由 bindNav / 设置页标签点击写入，由 render 的收尾处消费并清空。
 let pendingScrollRestore = null;
 /**
- * 切视图时记下的**锚点**（位置 + 那条的 id）。
+ * 本次切换要还原到的**目标视图自己的**锚点（位置 + 那条的 id）。
  *
  * 为什么不能只记像素：列表是虚拟窗口，数据从 `from` 开始取。只还原 scrollTop
- * 会让视口停在中间、数据仍从第 0 条开始 —— 表现就是「切回来中间被当成顶部」，
- * 后续收藏/新增也会按错误的位置算锚点。锚点带着 id，取页时会从它所在页开始。
+ * 会让视口停在中间、数据仍从第 0 条开始 —— 表现就是「切回来中间被当成顶部」。
+ * 为什么是「各记各的」：旧实现把**离开的页面**的锚点带到新页面，导致切回历史时
+ * 按别的页面的条目定位，位置总是偏一点（2026-12-16 用户实测「切换后上滑一点」）。
  */
 let pendingAnchor = null;
 
@@ -179,14 +245,20 @@ let maxRadius = 20;
 async function applyEffectInfo() {
   let info;
   try {
-    info = await invoke("effect_info");
+    info = await withBootRetry(() => invoke("effect_info"), "effect_info");
   } catch (e) {
+    // 重试耗尽才按兜底处理（正常不会走到：IPC 恢复后由更早的调用把日志补发出去）
+    reportFrontend("ERROR", "ui", `effect_info.failed err=${e}`);
     document.body.classList.add("tier-solid");
     document.getElementById("effect-debug").textContent =
       "读取材质档位失败（按 solid 处理）：" + e;
     return;
   }
 
+  // **先摘旧档位类再挂新的**：classList.add 只增不减，一旦挂过 tier-solid（或重复
+  // 调用换了档位），CSS 里旧规则仍命中、solid 永远赢 —— 之后怎么切高级材质都是
+  // 实底，只能重启（2026-12-16 实测）。
+  for (const cls of Object.values(TIER_CLASS)) document.body.classList.remove(cls);
   document.body.classList.add(TIER_CLASS[info.tier] || "tier-solid");
 
   maxRadius = info.tier === "system-backdrop" ? 12 : Math.min(info.maxRadius || 20, 20);
@@ -195,6 +267,11 @@ async function applyEffectInfo() {
 
   document.getElementById("effect-debug").textContent =
     `build ${info.build} · tier ${info.tier} · radius ${maxRadius}px`;
+  reportFrontend(
+    "INFO",
+    "ui",
+    `effect_info.ok tier=${info.tier} build=${info.build} round=${!!info.round}`
+  );
 }
 
 function applyTheme(dark) {
@@ -1103,21 +1180,36 @@ function bindNav() {
     const navItems = [...document.querySelectorAll(".nav-item[data-view]")];
     const prevIdx = navItems.findIndex((n) => n.classList.contains("is-active"));
     navSwapDir = navItems.indexOf(item) >= prevIdx ? 1 : -1;
-    // 「切换时记住位置」：必须在改 DOM **之前**读旧容器的 scrollTop，
-    // 一旦 innerHTML 被换掉，旧位置就没了。
+    // 「切换时记住位置」：必须在改 DOM **之前**读旧容器 —— 一旦 innerHTML 被换掉，
+    // 旧位置就没了。**每个页面各记各的**：当前页记下自己的位置，目标页取出自己的
+    // 记忆；没去过的页面从顶部开始。旧实现把「离开的页面」的锚点带到新页面，
+    // 切回历史时按别的页面的条目定位，位置会偏一点（2026-12-16 实测「上滑一点」）。
+    const targetView = item.dataset.view;
     if (settings?.keepScroll) {
       const oldView = document.getElementById("view");
       const oldHist = oldView.querySelector(".history");
-      const cur =
-        oldHist?.scrollTop ?? oldView.querySelector(".settings-body")?.scrollTop ?? 0;
-      viewScrollMemo.set(currentView, cur);
-      // 列表用锚点（虚拟窗口要按它对齐数据）；设置页不是虚拟列表，继续用像素
-      pendingAnchor = oldHist && wl ? wl.getAnchor() : null;
-      pendingScrollRestore =
-        item.dataset.view === "settings"
-          ? (viewScrollMemo.get("tab:" + settingsTab) ?? 0)
-          : null;
+      if (oldHist && wl) {
+        // 列表页：记锚点；当时就在顶部则记 null（下次回来从顶部开始）
+        const saved = oldHist.scrollTop <= TOP_EPS ? null : wl.getAnchor();
+        viewAnchorMemo.set(currentView, saved);
+        reportFrontend(
+          "INFO",
+          "scroll",
+          `save view=${currentView} anchor=${saved?.id ?? "-"} dy=${Math.round(saved?.dy ?? 0)} ` +
+            `first=${wl.firstVisible?.() ?? "-"} top=${Math.round(oldHist.scrollTop)} ` +
+            `total=${wl.total} start=${wl.start}`
+        );
+      } else {
+        const cur = oldView.querySelector(".settings-body")?.scrollTop ?? 0;
+        viewScrollMemo.set(currentView, cur);
+      }
+      const targetIsSettings = targetView === "settings";
+      pendingAnchor = targetIsSettings ? null : (viewAnchorMemo.get(targetView) ?? null);
+      pendingScrollRestore = targetIsSettings
+        ? (viewScrollMemo.get("tab:" + settingsTab) ?? 0)
+        : null;
     } else {
+      viewAnchorMemo.clear();
       pendingAnchor = null;
       pendingScrollRestore = null;
     }
@@ -1127,7 +1219,7 @@ function bindNav() {
       .querySelectorAll(".nav-item")
       .forEach((n) => n.classList.remove("is-active"));
     item.classList.add("is-active");
-    currentView = item.dataset.view;
+    currentView = targetView;
     rememberView();
     // 换分类 = 换了一批条目，选中集合不再对应，直接退出批量模式
     selectMode = false;
@@ -1393,18 +1485,18 @@ function scheduleWindowRender() {
 }
 
 /**
- * 回到顶部：滚过一屏才出现。
+ * 回到顶部：每个列表页都有（设置页由 hideToTop 收起），页面向下滚过一点就出现。
  *
- * 节流用 `passive` 就行：这里只读 `scrollTop`、只切一个 class，
- * 不需要额外防抖（滚动事件本身已经是按帧合并的）。
- * 平滑滚动要尊重系统的「减少动画」开关。
+ * 旧条件 `scrollTop > clientHeight`（滚过一屏才出现）会让短列表永远没有这个按钮 ——
+ * 图片 / 文件页只有十几条，最大滚动量还不到一屏高（2026-12-16 用户实测）。
+ * 监听用 `passive` 即可：只读 `scrollTop`、只切一个 class，滚动事件本身已按帧合并；
+ * 滚动高度被浏览器夹在有效范围里，所以只看 scrollTop 即可，不需要再算能否滚动。
  */
 function bindToTop(scroller) {
   const btn = document.getElementById("to-top");
   if (!btn) return;
   const update = () => {
-    // 只有超过一屏才给按钮：短列表一屏装得下，按钮反而碍事
-    btn.classList.toggle("is-on", scroller.scrollTop > scroller.clientHeight);
+    btn.classList.toggle("is-on", scroller.scrollTop > 2);
   };
   scroller.addEventListener("scroll", update, { passive: true });
   btn.onclick = () => {
@@ -1501,8 +1593,19 @@ function absorbPage(offset, pageItems) {
     wlState = { start: offset, items: pageItems.slice() };
   }
   if (wl) {
+    // 并页后偏移表会变：未加载区按「平均估值」排的行，在新窗口里换成了真实类高度，
+    // 视口里正在看的内容会整体平移（实测：121 条、锚点在第 37 条，补回第 0 页后顶行
+    // 跳到第 45 条）。先记下视口顶端的锚点，并完页按 id 还原。
+    const anchor = wl.getAnchor();
     wl.setTotal(wlTotal);
     wl.setWindow(wlState.start, wlState.items);
+    if (anchor) wl.restoreAnchor(anchor);
+    reportFrontend(
+      "INFO",
+      "scroll",
+      `absorb offset=${offset} n=${pageItems.length} start=${wlState.start} ` +
+        `anchor=${anchor?.id ?? "-"} dy=${Math.round(anchor?.dy ?? 0)} first=${wl.firstVisible()} top=${Math.round(wl.scroller.scrollTop)}`
+    );
   }
 }
 
@@ -1574,15 +1677,24 @@ async function renderWindow({ keepScroll = false } = {}) {
   const navAnchor = pendingAnchor;
   pendingAnchor = null;
   const anchor = navAnchor ?? (keepScroll && wl && !wasAtTop ? wl.getAnchor() : null);
-  // 保位置时取「锚点所在的那一页」而不是窗口起点：窗口可能有上千条（一路滚下来
-  // 累积的），只取起点那一页会把视口里的内容整片丢掉。
+  // 取页起点：
+  //   · keepScroll（同一视图内重绘）：锚点下标在旧列表的 idToIndex 里查得到，
+  //     从它所在页（页对齐）开始取；
+  //   · navAnchor（切回某视图）：锚点是**目标视图自己的**记忆，旧列表里查不到它的
+  //     下标 —— 只传 anchorId、offset 传 0，由后端按锚点校正给出它所在的那一页。
   let from = 0;
   let anchorId = null;
-  if (keepScroll && wl && anchor && anchor.id != null) {
-    const at = wl.idToIndex.get(anchor.id);
-    if (at !== undefined) {
-      from = Math.max(0, Math.floor(at / WINDOW_LIMIT) * WINDOW_LIMIT);
+  let anchorAt = null;
+  if (anchor && anchor.id != null) {
+    if (navAnchor) {
       anchorId = anchor.id;
+    } else if (keepScroll && wl) {
+      const at = wl.idToIndex.get(anchor.id);
+      if (at !== undefined) {
+        anchorAt = at;
+        from = Math.max(0, Math.floor(at / WINDOW_LIMIT) * WINDOW_LIMIT);
+        anchorId = anchor.id;
+      }
     }
   }
 
@@ -1612,6 +1724,7 @@ async function renderWindow({ keepScroll = false } = {}) {
       view.innerHTML = `<div class="empty"><div class="empty-title">列表加载失败</div>
         <div class="empty-sub">请重试，或查看日志</div></div>`;
       flushNavSwap(view);
+      hideToTop();
       if (wl) {
         wl.destroy();
         wl = null;
@@ -1634,11 +1747,24 @@ async function renderWindow({ keepScroll = false } = {}) {
     }
     wlState = null;
     flushNavSwap(view);
+    hideToTop();
     // **不要在这里清 items**：它是全量轻量索引，与「当前视图/搜索是否有结果」
     // 无关。清掉之后搜 0 条再清搜索，索引就空了 → 批量勾选文件条目删除时
     // askPurgeFiles 筛不到目标 → 确认框被跳过 → 开了「同时删本地文件」也不删
     // （复核 P1-终审-1，与 e70a802 同一类静默失效）。
     return;
+  }
+
+  // 切页回来时记忆里的那条可能已经不在了（被删 / 被清理）：此时从顶部开始，
+  // 不能拿 anchor.dy 当 scrollTop —— 那是行内偏移（几十像素），会把页面停在顶部附近。
+  let restoreAnchor = anchor;
+  if (
+    navAnchor &&
+    restoreAnchor &&
+    restoreAnchor.id != null &&
+    !res.items.some((it) => it.id === restoreAnchor.id)
+  ) {
+    restoreAnchor = null;
   }
 
   wlState = { start: res.offset, items: res.items.slice() };
@@ -1650,24 +1776,36 @@ async function renderWindow({ keepScroll = false } = {}) {
   wl.setTotal(wlTotal);
   wl.setWindow(wlState.start, wlState.items);
   wl.render();
-  if (anchor) {
+  if (restoreAnchor) {
     // **必须在行进 DOM 之后**再设 scrollTop。新容器刚 appendChild、行还没填时，
     // 浏览器算出的 scrollHeight / clientHeight 都是 0，赋进去的值会被静默夹回 0
     // —— 表现就是「点了收藏 / 来了新内容，列表跳回顶部」，而且不报任何错。
-    wl.restoreAnchor(anchor);
+    const wanted = restoreAnchor;
+    wl.restoreAnchor(wanted);
     // 图片行的高度要等首帧标定，个别情况下这一帧仍被夹住 → 下一帧再对齐一次。
     const restoreToken = wlToken;
     requestAnimationFrame(() => {
-      if (restoreToken === wlToken && wl?.scroller) wl.restoreAnchor(anchor);
+      if (restoreToken === wlToken && wl?.scroller) wl.restoreAnchor(wanted);
     });
   }
   // 「切换时记住位置」：必须在内容进 DOM **之后**设置，否则高度还是 0，
   // 浏览器会把 scrollTop 夹回 0（赋值不报错，表现为「开关开了也没用」）。
   // 像素还原只作兜底：锚点已经能精确定位，再叠一次像素会把位置带偏
-  if (!anchor && pendingScrollRestore !== null) {
+  if (!restoreAnchor && pendingScrollRestore !== null) {
     wl.scroller.scrollTop = pendingScrollRestore;
   }
   pendingScrollRestore = null;
+  // 滚动排障一行摘要：保位置出问题时按时间戳找这一行，就能看出断在哪一步
+  // （是否走了锚点、后端是否把窗口平移了、还原后视口第一条是谁）。
+  reportFrontend(
+    "INFO",
+    "scroll",
+    `refresh keep=${keepScroll ? 1 : 0} nav=${navAnchor ? 1 : 0} atTop=${wasAtTop ? 1 : 0} ` +
+      `anchor=${restoreAnchor?.id ?? (anchor ? String(anchor.id) : "-")} dy=${Math.round(restoreAnchor?.dy ?? 0)} at=${anchorAt ?? "-"} ` +
+      `from=${from} got=${res.offset}+${res.items.length}/${wlTotal} ` +
+      `first=${wl?.firstVisible?.() ?? "-"} top=${Math.round(wl?.scroller.scrollTop ?? 0)} ` +
+      `max=${Math.round((wl?.scroller.scrollHeight ?? 0) - (wl?.scroller.clientHeight ?? 0))}`
+  );
   schedulePrefetch();
   // 文件失效检测只查**已加载**的行 —— 全量查一次 10 万个 id 是旧路径的成本
   refreshMissing(wlState.items);
@@ -1700,6 +1838,21 @@ function render({ keepScroll = false } = {}) {
     // 作废在途的列表渲染：`renderWindow` 现在是「取页完成后才拆建」，
     // 若不拦住，切到设置页后回来的那次渲染会把设置页整个覆盖成列表。
     wlToken++;
+    if (!settings) {
+      // 配置没读到就不能按默认值整页渲染 —— 那会把所有开关画成「关」，让用户以为
+      // 设置被重置（2026-12-16 实测）。给出明确状态并重新拉取，成功后重画本页。
+      view.innerHTML = `<div class="empty"><div class="empty-title">设置读取中…</div>
+        <div class="empty-sub">正在重新读取配置，稍等片刻</div></div>`;
+      flushNavSwap(view);
+      hideToTop();
+      withBootRetry(() => invoke("get_settings"), "get_settings")
+        .then((s) => {
+          settings = s;
+          if (currentView === "settings") render();
+        })
+        .catch(() => {});
+      return;
+    }
     // 设置页的滚动容器是 .settings-body，与列表的 .history 不是同一个。
     // 不单独保住它的话，任何一次重绘都会把设置页弹回顶部 —— 用户正看着
     // 某一项时后台来了新内容，页面就自己跳了。
@@ -1725,6 +1878,7 @@ function render({ keepScroll = false } = {}) {
   if (currentView === "files" && !fileCopyOn()) {
     // 同上：说明页不是列表，别让在途的列表渲染回来覆盖它
     wlToken++;
+    pendingAnchor = null; // 说明页不渲染列表，切页锚点别留给后面的重绘
     document.getElementById("status-count").textContent = "共 0 条";
     view.innerHTML = `<div class="empty">
       <div class="empty-title">文件复制已关闭</div>
@@ -4140,7 +4294,7 @@ async function reloadSettings() {
 }
 
 // ---------------------------------------------------------------------------
-// 首次运行功能导览（12 步卡片式巡览，文案见 ONBOARDING.md）
+// 首次运行功能导览（12 步卡片式巡览，文案见 docs/tour-copy.md）
 //
 // 为什么是卡片而不是聚光灯指引：窗口只有 1060×690，遮罩挖洞很容易连要指的
 // 控件一起盖住；而且控件位置随视图、分栏、窗口尺寸变化，定位逻辑必然错位。
@@ -4897,7 +5051,10 @@ function bindSettings(view) {
       try {
         await invoke("set_keep_scroll", { value: keepScrollEl.checked });
         settings = await invoke("get_settings");
-        if (!keepScrollEl.checked) viewScrollMemo.clear();
+        if (!keepScrollEl.checked) {
+          viewScrollMemo.clear();
+          viewAnchorMemo.clear();
+        }
         // 一句话就够：这个开关的效果要切一次才看得见，文案说明状态而不解释原理
         toast(keepScrollEl.checked ? "保留滚动位置" : "关闭位置记忆");
       } catch (e) {
@@ -5043,14 +5200,20 @@ async function main() {
 
   // 初始历史
   try {
-    items = await invoke("list_item_ids");
+    items = await withBootRetry(() => invoke("list_item_ids"), "list_item_ids");
   } catch (e) {
     console.error("load history failed", e);
   }
 
   // 配置与版本号（状态栏）
   try {
-    settings = await invoke("get_settings");
+    settings = await withBootRetry(() => invoke("get_settings"), "get_settings");
+    reportFrontend(
+      "INFO",
+      "boot",
+      `settings.ok round=${!!settings.roundMode} theme=${settings.themeMode} ` +
+        `alpha=${settings.materialAlpha} keepScroll=${!!settings.keepScroll}`
+    );
     // 先落一次浓度（CSS 层，窗口主体的不透明度）。此刻 body.dark 可能还没同步，
     // 深色启动会先落浅色值、紧接着 `applyThemeMode` 再按深色值重算 —— 中间那一帧
     // 发生在首帧绘制前后，肉眼看不到；反过来先套主题再落浓度则会把「未加载配置」
@@ -5081,7 +5244,7 @@ async function main() {
     console.error("load settings failed", e);
   }
   try {
-    const rawVer = await getVersion();
+    const rawVer = await withBootRetry(() => getVersion(), "getVersion");
     // 预发布版把后缀换成可读的「Beta」：`2.6.10-beta` → `2.6.10 Beta`。
     //
     // 原来写 `2.6.10-beta（Beta）`，同一个词说两遍；改成替换后缀而不是追加，
@@ -5100,9 +5263,21 @@ async function main() {
 
   // 页面可能是「低占用释放后重建」加载的：把上次停的视图/标签恢复回来再渲染。
   // 正常启动（不是重建）仍落在首页 —— 打开剪贴板就是要看历史。
-  const rebuilt = await invoke("take_just_rebuilt").catch(() => false);
+  // 注意：这条**不能**套 withBootRetry —— 它是「取走即清零」的一次性语义，
+  // 超时重发会第二次拿到 false，把重建状态吃掉。走到这里 IPC 早已就绪，单次即可。
+  const rebuilt = await invoke("take_just_rebuilt").catch((e) => {
+    reportFrontend("WARN", "boot", `take_just_rebuilt.fail err=${e}`);
+    return false;
+  });
   if (rebuilt) restoreView();
   render();
+  reportFrontend(
+    "INFO",
+    "boot",
+    `boot.ready ms=${Math.round(performance.now())} settings=${settings ? "ok" : "null"} items=${items.length}`
+  );
+  // 启动早期失败的上报（含 invoke.fail 那些重试记录）在 IPC 恢复后补发
+  void flushFrontendLogBacklog();
 
   // 首次运行引导（只在全新安装后的第一次启动出现）。
   // 顺序：功能导览 → 开机自启 →（首次点关闭时）后台运行询问。
@@ -5117,7 +5292,7 @@ async function main() {
   // Rust 启动时已在后台自检过一次（失败或没有新版都静默）。这里先读缓存把红点
   // 补上，再监听自检结果事件 —— 自检通常比前端就绪慢，所以两条路都要走。
   try {
-    updateInfo = await invoke("update_state");
+    updateInfo = await withBootRetry(() => invoke("update_state"), "update_state");
   } catch (e) {
     updateInfo = null;
   }

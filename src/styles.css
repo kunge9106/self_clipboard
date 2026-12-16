@@ -1462,7 +1462,7 @@ html:not(.hovers-off) .seg button:not(.on):hover {
 }
 
 /* 右侧内容 */
-/* 回到顶部：滚过一屏才出现。
+/* 回到顶部：列表页向下滚过一点就出现（设置页隐藏）。
    材质沿用玻璃令牌 —— `--glass-strong` 深浅各定一档、且乘了 `--mat-k`，
    所以它会跟着「材质浓度」滑块一起变，深色下不会发白。 */
 .to-top {
@@ -1917,6 +1917,12 @@ html:not(.hovers-off) .btn-primary.is-cta:hover {
 .vl-inner {
   position: relative;
   width: 100%;
+  /* .history 是 flex 列容器（gap:8px 那套是给旧的流式列表用的）。flex 子项默认
+     flex-shrink:1，会把这里用 JS 设的「总高」压回容器高度 —— 于是 scrollHeight
+     只能靠已渲染的行（绝对定位、translateY）撑出来：还原到远处位置时 scrollTop
+     被浏览器夹在一个固定小位置、滚不到目标（2026-12-16 实测 first 总停在 7、
+     top 573），要等预取把上方页并回来才勉强伸长。必须 flex:none 让总高生效。 */
+  flex: none;
 }
 
 .vl-row {
