@@ -284,12 +284,11 @@ self_clipboard/
 │   └─ tauri.conf.json      窗口、打包、WebView2 参数
 ├─ test/                    前端单测（node --test）
 ├─ scripts/                 审计 / 版本号 / 清理辅助脚本
-├─ docs/                    专项方案与归档（archive/ 为历史文档）
+├─ docs/                    专项方案（UI_REFACTOR_PLAN.md 等）与历史归档（archive/）
 ├─ assets/readme/           README 用图
 ├─ DESIGN.md                设计文档：架构、材质取舍、决策记录
 ├─ CONTRIBUTING.md          分支与发版纪律
-├─ CHANGELOG.md             更新日志，随包内嵌
-└─ UI_REFACTOR_PLAN.md      UI 改造方案镜像（真源在外部，只读）
+└─ CHANGELOG.md             更新日志，随包内嵌
 ```
 
 ## 已知限制
