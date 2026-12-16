@@ -51,19 +51,82 @@ const appWindow = getCurrentWindow();
 // 防递归：reportFrontend 自身绝不再调 console.error（内部全 try/catch 吞掉），
 // 否则上报失败→console.error→再上报→死循环。
 // ---------------------------------------------------------------------------
-function reportFrontend(level, tag, msg) {
+// 启动早期 IPC 没就绪时，连「上报日志」本身都会失败 —— 最需要日志的那几秒反而一片
+// 空白（2026-12-16 实测：首次启动降级成实底，日志里没有任何前端 ERROR）。
+// 失败的上报先入队，IPC 通了由 flushFrontendLogBacklog 补发。上限 200 条，
+// 免得 IPC 永久不可用时队列无限增长。
+const frontendLogBacklog = [];
+const FRONTEND_LOG_BACKLOG_MAX = 200;
+let frontendLogFlushing = false;
+function queueFrontendLog(entry) {
+  if (frontendLogBacklog.length >= FRONTEND_LOG_BACKLOG_MAX) frontendLogBacklog.shift();
+  frontendLogBacklog.push(entry);
+}
+async function flushFrontendLogBacklog() {
+  if (frontendLogFlushing) return; // 同一时刻只跑一条补发链，避免并发 shift 漏条目
+  frontendLogFlushing = true;
   try {
-    invoke("frontend_log", {
-      // 统一大写：调用点历史上混用了 "warn" / "WARN" / "ERROR"，检索日志时
-      // 只搜大写会漏掉小写的那几条（审查 O2）。入口收口比逐个改调用点可靠 ——
-      // 新写的调用忘了规范也不会再分叉。
-      level: String(level).toUpperCase(),
-      tag,
-      msg: String(msg).slice(0, 2000),
-    }).catch(() => {});
-  } catch {
-    /* 上报失败就放弃，绝不能再抛 */
+    while (frontendLogBacklog.length) {
+      const entry = frontendLogBacklog[0];
+      try {
+        await invoke("frontend_log", entry);
+      } catch {
+        return; // 还不通就留着，下次再试
+      }
+      frontendLogBacklog.shift();
+    }
+  } finally {
+    frontendLogFlushing = false;
   }
+}
+
+function reportFrontend(level, tag, msg) {
+  const entry = {
+    // 统一大写：调用点历史上混用了 "warn" / "WARN" / "ERROR"，检索日志时
+    // 只搜大写会漏掉小写的那几条（审查 O2）。入口收口比逐个改调用点可靠 ——
+    // 新写的调用忘了规范也不会再分叉。
+    level: String(level).toUpperCase(),
+    tag,
+    msg: String(msg).slice(0, 2000),
+  };
+  try {
+    invoke("frontend_log", entry)
+      .then(() => {
+        // 通道通着，顺手把之前积压的补发掉（不 await，绝不阻塞调用方）
+        if (frontendLogBacklog.length) void flushFrontendLogBacklog();
+      })
+      .catch(() => queueFrontendLog(entry));
+  } catch {
+    // 启动早期 Tauri 注入未就绪时 invoke 会直接抛；同样先入队，等 IPC 通了补发
+    queueFrontendLog(entry);
+  }
+}
+
+/**
+ * 启动期的调用：失败 / 超时就退避重试，并记录每次失败与最终结果。
+ *
+ * 为什么需要：启动瞬间前端脚本可能早于 IPC 通道就绪就跑起来（WebView2 冷启动更慢）。
+ * 旧代码把一次失败当成了永久结论 —— `effect_info` 失败给 body 挂上 tier-solid 且
+ * 再也不摘、`get_settings` 失败就带着空配置把设置页画成全关。2026-12-16 首次开机
+ * 实测到的正是这个状态，只有重启才恢复。启动期的调用必须等到 IPC 就绪为止。
+ */
+async function withBootRetry(fn, label, { attempts = 6, timeoutMs = 1500 } = {}) {
+  let lastErr;
+  for (let n = 1; n <= attempts; n++) {
+    try {
+      const timeout = new Promise((_, reject) =>
+        setTimeout(() => reject(new Error(`timeout ${timeoutMs}ms`)), timeoutMs)
+      );
+      const res = await Promise.race([fn(), timeout]);
+      if (n > 1) reportFrontend("INFO", "boot", `invoke.retry.ok cmd=${label} attempt=${n}`);
+      return res;
+    } catch (e) {
+      lastErr = e;
+      reportFrontend("WARN", "boot", `invoke.fail cmd=${label} attempt=${n}/${attempts} err=${e}`);
+      if (n < attempts) await new Promise((r) => setTimeout(r, 150 * n));
+    }
+  }
+  throw lastErr;
 }
 
 window.addEventListener("error", (e) => {
@@ -179,14 +242,20 @@ let maxRadius = 20;
 async function applyEffectInfo() {
   let info;
   try {
-    info = await invoke("effect_info");
+    info = await withBootRetry(() => invoke("effect_info"), "effect_info");
   } catch (e) {
+    // 重试耗尽才按兜底处理（正常不会走到：IPC 恢复后由更早的调用把日志补发出去）
+    reportFrontend("ERROR", "ui", `effect_info.failed err=${e}`);
     document.body.classList.add("tier-solid");
     document.getElementById("effect-debug").textContent =
       "读取材质档位失败（按 solid 处理）：" + e;
     return;
   }
 
+  // **先摘旧档位类再挂新的**：classList.add 只增不减，一旦挂过 tier-solid（或重复
+  // 调用换了档位），CSS 里旧规则仍命中、solid 永远赢 —— 之后怎么切高级材质都是
+  // 实底，只能重启（2026-12-16 实测）。
+  for (const cls of Object.values(TIER_CLASS)) document.body.classList.remove(cls);
   document.body.classList.add(TIER_CLASS[info.tier] || "tier-solid");
 
   maxRadius = info.tier === "system-backdrop" ? 12 : Math.min(info.maxRadius || 20, 20);
@@ -195,6 +264,11 @@ async function applyEffectInfo() {
 
   document.getElementById("effect-debug").textContent =
     `build ${info.build} · tier ${info.tier} · radius ${maxRadius}px`;
+  reportFrontend(
+    "INFO",
+    "ui",
+    `effect_info.ok tier=${info.tier} build=${info.build} round=${!!info.round}`
+  );
 }
 
 function applyTheme(dark) {
@@ -1501,8 +1575,19 @@ function absorbPage(offset, pageItems) {
     wlState = { start: offset, items: pageItems.slice() };
   }
   if (wl) {
+    // 并页后偏移表会变：未加载区按「平均估值」排的行，在新窗口里换成了真实类高度，
+    // 视口里正在看的内容会整体平移（实测：121 条、锚点在第 37 条，补回第 0 页后顶行
+    // 跳到第 45 条）。先记下视口顶端的锚点，并完页按 id 还原。
+    const anchor = wl.getAnchor();
     wl.setTotal(wlTotal);
     wl.setWindow(wlState.start, wlState.items);
+    if (anchor) wl.restoreAnchor(anchor);
+    reportFrontend(
+      "INFO",
+      "scroll",
+      `absorb offset=${offset} n=${pageItems.length} start=${wlState.start} ` +
+        `anchor=${anchor?.id ?? "-"} first=${wl.firstVisible()} top=${Math.round(wl.scroller.scrollTop)}`
+    );
   }
 }
 
@@ -1578,9 +1663,11 @@ async function renderWindow({ keepScroll = false } = {}) {
   // 累积的），只取起点那一页会把视口里的内容整片丢掉。
   let from = 0;
   let anchorId = null;
+  let anchorAt = null;
   if (keepScroll && wl && anchor && anchor.id != null) {
     const at = wl.idToIndex.get(anchor.id);
     if (at !== undefined) {
+      anchorAt = at;
       from = Math.max(0, Math.floor(at / WINDOW_LIMIT) * WINDOW_LIMIT);
       anchorId = anchor.id;
     }
@@ -1668,6 +1755,16 @@ async function renderWindow({ keepScroll = false } = {}) {
     wl.scroller.scrollTop = pendingScrollRestore;
   }
   pendingScrollRestore = null;
+  // 滚动排障一行摘要：保位置出问题时按时间戳找这一行，就能看出断在哪一步
+  // （是否走了锚点、后端是否把窗口平移了、还原后视口第一条是谁）。
+  reportFrontend(
+    "INFO",
+    "scroll",
+    `refresh keep=${keepScroll ? 1 : 0} atTop=${wasAtTop ? 1 : 0} ` +
+      `anchor=${anchorId ?? (anchor ? String(anchor.id) : "-")} at=${anchorAt ?? "-"} ` +
+      `from=${from} got=${res.offset}+${res.items.length}/${wlTotal} ` +
+      `first=${wl?.firstVisible?.() ?? "-"} top=${Math.round(wl?.scroller.scrollTop ?? 0)}`
+  );
   schedulePrefetch();
   // 文件失效检测只查**已加载**的行 —— 全量查一次 10 万个 id 是旧路径的成本
   refreshMissing(wlState.items);
@@ -1700,6 +1797,21 @@ function render({ keepScroll = false } = {}) {
     // 作废在途的列表渲染：`renderWindow` 现在是「取页完成后才拆建」，
     // 若不拦住，切到设置页后回来的那次渲染会把设置页整个覆盖成列表。
     wlToken++;
+    if (!settings) {
+      // 配置没读到就不能按默认值整页渲染 —— 那会把所有开关画成「关」，让用户以为
+      // 设置被重置（2026-12-16 实测）。给出明确状态并重新拉取，成功后重画本页。
+      view.innerHTML = `<div class="empty"><div class="empty-title">设置读取中…</div>
+        <div class="empty-sub">正在重新读取配置，稍等片刻</div></div>`;
+      flushNavSwap(view);
+      hideToTop();
+      withBootRetry(() => invoke("get_settings"), "get_settings")
+        .then((s) => {
+          settings = s;
+          if (currentView === "settings") render();
+        })
+        .catch(() => {});
+      return;
+    }
     // 设置页的滚动容器是 .settings-body，与列表的 .history 不是同一个。
     // 不单独保住它的话，任何一次重绘都会把设置页弹回顶部 —— 用户正看着
     // 某一项时后台来了新内容，页面就自己跳了。
@@ -5043,14 +5155,20 @@ async function main() {
 
   // 初始历史
   try {
-    items = await invoke("list_item_ids");
+    items = await withBootRetry(() => invoke("list_item_ids"), "list_item_ids");
   } catch (e) {
     console.error("load history failed", e);
   }
 
   // 配置与版本号（状态栏）
   try {
-    settings = await invoke("get_settings");
+    settings = await withBootRetry(() => invoke("get_settings"), "get_settings");
+    reportFrontend(
+      "INFO",
+      "boot",
+      `settings.ok round=${!!settings.roundMode} theme=${settings.themeMode} ` +
+        `alpha=${settings.materialAlpha} keepScroll=${!!settings.keepScroll}`
+    );
     // 先落一次浓度（CSS 层，窗口主体的不透明度）。此刻 body.dark 可能还没同步，
     // 深色启动会先落浅色值、紧接着 `applyThemeMode` 再按深色值重算 —— 中间那一帧
     // 发生在首帧绘制前后，肉眼看不到；反过来先套主题再落浓度则会把「未加载配置」
@@ -5081,7 +5199,7 @@ async function main() {
     console.error("load settings failed", e);
   }
   try {
-    const rawVer = await getVersion();
+    const rawVer = await withBootRetry(() => getVersion(), "getVersion");
     // 预发布版把后缀换成可读的「Beta」：`2.6.10-beta` → `2.6.10 Beta`。
     //
     // 原来写 `2.6.10-beta（Beta）`，同一个词说两遍；改成替换后缀而不是追加，
@@ -5100,9 +5218,21 @@ async function main() {
 
   // 页面可能是「低占用释放后重建」加载的：把上次停的视图/标签恢复回来再渲染。
   // 正常启动（不是重建）仍落在首页 —— 打开剪贴板就是要看历史。
-  const rebuilt = await invoke("take_just_rebuilt").catch(() => false);
+  // 注意：这条**不能**套 withBootRetry —— 它是「取走即清零」的一次性语义，
+  // 超时重发会第二次拿到 false，把重建状态吃掉。走到这里 IPC 早已就绪，单次即可。
+  const rebuilt = await invoke("take_just_rebuilt").catch((e) => {
+    reportFrontend("WARN", "boot", `take_just_rebuilt.fail err=${e}`);
+    return false;
+  });
   if (rebuilt) restoreView();
   render();
+  reportFrontend(
+    "INFO",
+    "boot",
+    `boot.ready ms=${Math.round(performance.now())} settings=${settings ? "ok" : "null"} items=${items.length}`
+  );
+  // 启动早期失败的上报（含 invoke.fail 那些重试记录）在 IPC 恢复后补发
+  void flushFrontendLogBacklog();
 
   // 首次运行引导（只在全新安装后的第一次启动出现）。
   // 顺序：功能导览 → 开机自启 →（首次点关闭时）后台运行询问。
@@ -5117,7 +5247,7 @@ async function main() {
   // Rust 启动时已在后台自检过一次（失败或没有新版都静默）。这里先读缓存把红点
   // 补上，再监听自检结果事件 —— 自检通常比前端就绪慢，所以两条路都要走。
   try {
-    updateInfo = await invoke("update_state");
+    updateInfo = await withBootRetry(() => invoke("update_state"), "update_state");
   } catch (e) {
     updateInfo = null;
   }
