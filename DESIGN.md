@@ -281,10 +281,9 @@ CF_DIB          → RawClip::ImageRaw  （待处理的原始位图，降采样�
 
 ## 四、存储设计（`store.rs` / `crypto.rs` / `query.rs` / `clipboard.rs`）
 
-> **现行实现**（v2.6.5 起）：索引为 `index.bin`（快照）+ `index.wal`（追加日志），
-> DPAPI 只包 `key.bin` 里的 32 字节密钥，数据用 AES-256-GCM；搜索与窗口取页在 `query.rs`。
-> 完整说明见 **§9.5**。本章 4.2–4.8 写于“整份 DPAPI 加密的 `index.json`”年代，
-> 保留作为决策背景与字段语义参考；与 §9.5 冲突处以 §9.5 为准。
+> 现行实现从 v2.6.5 起改为 `index.bin`（快照）+ `index.wal`（追加日志）：DPAPI 只包 `key.bin` 里的
+> 32 字节密钥，数据用 AES-256-GCM，搜索与取页在 `query.rs`，完整说明见 §9.5。下面 4.2–4.8 写于
+> `index.json` 整份 DPAPI 加密的年代，只作字段语义与决策背景参考；冲突处以 §9.5 为准。
 
 ### 4.1 目录布局
 
@@ -1273,7 +1272,7 @@ id 对得上的高度。
 
 ## 十、IPC 命令清单（`lib.rs`）
 
-> 下表为常用命令节选；完整清单以 `lib.rs` 的 `generate_handler!` 为准（当前 90 余个，含查询分页、设置项 setter、更新等）。加解密细节见 §9.5。
+以下只列常用命令，完整清单见 `lib.rs` 的 `generate_handler!`（90 余个）。
 
 | 命令 | 作用 |
 |---|---|
