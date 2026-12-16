@@ -6,6 +6,7 @@
 > 结果：本地 39 个、远端 76 个已改名；保留 `main`、`develop` 及 2.7.2 当次的 `fix/boot-ipc-and-scroll-anchor`、`docs/repo-tidy`。
 
 ## 归档分支（原分支名）
+
 | 原分支名 | 最后提交 |
 |---|---|
 | `chore/cleanup-dead-code` | 2026-11-05 |
